@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    name: Build & Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build with musl (Alpine container)
+        run: |
+          docker run --rm \
+            -v "$(pwd):/work" \
+            -w /work \
+            alpine:latest \
+            sh -c '
+              apk add --no-cache musl-dev gcc make
+              make CC=musl-gcc LDFLAGS=-static
+              strip ling-greetd-ipc
+            '
+
+      - name: Verify binary
+        run: |
+          file ling-greetd-ipc
+          du -h ling-greetd-ipc
+          ldd ling-greetd-ipc 2>&1 || true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          files: ling-greetd-ipc
+          generate_release_notes: true

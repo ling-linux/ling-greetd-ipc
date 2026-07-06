@@ -22,7 +22,7 @@ jobs:
             alpine:latest \
             sh -c '
               apk add --no-cache musl-dev gcc make
-              make CC=musl-gcc LDFLAGS=-static
+              make CC=gcc LDFLAGS=-static
               strip ling-greetd-ipc
             '
 

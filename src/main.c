@@ -3,8 +3,8 @@
  *
  * 封装整个 greetd PAM 认证流程，供 shell greeter 以单命令调用。
  *
- * 用法:
- *   ling-greetd-ipc login <socket> <username> <password> <cmd> [args...]
+ * 用法：
+ *   echo "密码" | ling-greetd-ipc login <socket> <username> <cmd> [args...]
  *
  *   返回 0: 认证成功，会话已启动
  *   返回 1: 认证或通信失败（错误描述输出到 stderr）
@@ -12,6 +12,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,53 +20,79 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#define FRAME_MAX_LEN 65536  /* greetd 响应帧最大字节数 */
+
 /* ---- 通用工具 ---- */
 
-[[noreturn]] static void die(const char *msg) {
+__attribute__((__noreturn__)) static void die(const char *msg) {
     fprintf(stderr, "ling-greetd-ipc: %s: %s\n", msg, strerror(errno));
     exit(1);
 }
 
-[[noreturn]] static void die_msg(const char *msg) {
+__attribute__((__noreturn__)) static void die_msg(const char *msg) {
     fprintf(stderr, "ling-greetd-ipc: %s\n", msg);
     exit(1);
 }
 
+/* 从 stdin 读取密码（最多 n-1 字节，不含换行符） */
+static int read_password(char *buf, size_t n) {
+    if (!fgets(buf, (int)n, stdin)) return -1;
+    size_t len = strlen(buf);
+    if (len > 0 && buf[len - 1] == '\n') buf[len - 1] = '\0';
+    return 0;
+}
+
 /* ---- JSON 工具（最小化实现，不依赖外部库）---- */
 
-/* JSON 字符串转义，结果写入 buf，最多 n 字节（含 '\0'） */
+/* JSON 字符串转义，结果写入 buf，最多 n 字节（含 '\0'）。
+   返回 0 = 成功，-1 = 缓冲区不足（buf 内容不完整）。 */
 static int json_escape(char *buf, size_t n, const char *src) {
     const char *hex = "0123456789abcdef";
     char *p = buf;
-    char *end = buf + n - 1; /* 保留一位给 '\0' */
+    const char *end = buf + n - 1; /* 保留一位给 '\0' */
 
-    for (; *src && p < end; src++) {
+    for (; *src; src++) {
         unsigned char c = (unsigned char)*src;
         switch (c) {
-        case '"':  if (p + 1 < end) { *p++ = '\\'; *p++ = '"';  } break;
-        case '\\': if (p + 1 < end) { *p++ = '\\'; *p++ = '\\'; } break;
-        case '\b': if (p + 1 < end) { *p++ = '\\'; *p++ = 'b';  } break;
-        case '\f': if (p + 1 < end) { *p++ = '\\'; *p++ = 'f';  } break;
-        case '\n': if (p + 1 < end) { *p++ = '\\'; *p++ = 'n';  } break;
-        case '\r': if (p + 1 < end) { *p++ = '\\'; *p++ = 'r';  } break;
-        case '\t': if (p + 1 < end) { *p++ = '\\'; *p++ = 't';  } break;
+        case '"':
+            if (p + 2 > end) return -1;
+            *p++ = '\\'; *p++ = '"'; break;
+        case '\\':
+            if (p + 2 > end) return -1;
+            *p++ = '\\'; *p++ = '\\'; break;
+        case '\b':
+            if (p + 2 > end) return -1;
+            *p++ = '\\'; *p++ = 'b'; break;
+        case '\f':
+            if (p + 2 > end) return -1;
+            *p++ = '\\'; *p++ = 'f'; break;
+        case '\n':
+            if (p + 2 > end) return -1;
+            *p++ = '\\'; *p++ = 'n'; break;
+        case '\r':
+            if (p + 2 > end) return -1;
+            *p++ = '\\'; *p++ = 'r'; break;
+        case '\t':
+            if (p + 2 > end) return -1;
+            *p++ = '\\'; *p++ = 't'; break;
         default:
             if (c < 0x20) {
-                if (p + 5 < end) {
-                    *p++ = '\\'; *p++ = 'u'; *p++ = '0'; *p++ = '0';
-                    *p++ = hex[c >> 4];  *p++ = hex[c & 0xf];
-                }
+                if (p + 7 > end) return -1;
+                *p++ = '\\'; *p++ = 'u'; *p++ = '0'; *p++ = '0';
+                *p++ = hex[c >> 4]; *p++ = hex[c & 0xf];
             } else {
-                *p++ = c;
+                if (p + 1 > end) return -1;
+                *p++ = (char)c;
             }
             break;
         }
     }
     *p = '\0';
-    return (int)(p - buf);
+    return 0;
 }
 
-/* 从 JSON 字符串中提取 "type" 字段的值，写入 out（最多 n 字节） */
+/* 从 JSON 字符串中提取 "type" 字段的值，写入 out（最多 n 字节）。
+   返回 0 = 成功，-1 = 未找到。 */
 static int json_get_type(const char *json, char *out, size_t n) {
     const char *key = "\"type\":\"";
     const char *p = strstr(json, key);
@@ -97,7 +124,7 @@ static int json_get_type(const char *json, char *out, size_t n) {
     return 0;
 }
 
-/* 从 JSON 中提取 "description" 字段的值 */
+/* 从 JSON 中提取 "description" 字段的值。 */
 static int json_get_desc(const char *json, char *out, size_t n) {
     const char *key = "\"description\":\"";
     const char *p = strstr(json, key);
@@ -147,61 +174,74 @@ static int connect_socket(const char *path) {
 
 /* ---- greetd IPC 帧读写 ---- */
 
+/* 循环写入（处理短写） */
+static void write_all(int fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n <= 0) die("write");
+        p += n;
+        len -= (size_t)n;
+    }
+}
+
 /* 发送一帧：4 字节长度（本地字节序）+ JSON 载荷 */
 static void write_frame(int fd, const char *payload) {
     uint32_t len = (uint32_t)strlen(payload);
-    if (write(fd, &len, sizeof(len)) != sizeof(len))
-        die("write frame header");
-    if (write(fd, payload, len) != (ssize_t)len)
-        die("write frame body");
+    write_all(fd, &len, sizeof(len));
+    write_all(fd, payload, len);
+}
+
+/* 循环读取（处理短读） */
+static void read_all(int fd, void *buf, size_t len) {
+    char *p = (char *)buf;
+    while (len > 0) {
+        ssize_t n = read(fd, p, len);
+        if (n <= 0) die("read");
+        p += n;
+        len -= (size_t)n;
+    }
 }
 
 /* 读取一帧：返回 malloc 分配的 JSON 字符串，调用者负责 free */
 static char *read_frame(int fd) {
     uint32_t len;
-    ssize_t n;
+    read_all(fd, &len, sizeof(len));
 
-    n = read(fd, &len, sizeof(len));
-    if (n == 0) die_msg("greetd closed connection");
-    if (n != sizeof(len)) die("read frame header");
+    if (len > FRAME_MAX_LEN)
+        die_msg("帧过长，greetd 响应异常");
 
     char *buf = malloc(len + 1);
     if (!buf) die("malloc");
-
-    size_t total = 0;
-    while (total < len) {
-        n = read(fd, buf + total, len - total);
-        if (n <= 0) { free(buf); die("read frame body"); }
-        total += (size_t)n;
-    }
+    read_all(fd, buf, len);
     buf[len] = '\0';
     return buf;
 }
 
 /* ---- JSON 消息构造 ---- */
 
-/* 构造 create_session 消息 */
 static void build_create_session(char *buf, size_t n, const char *username) {
     char esc[256];
-    json_escape(esc, sizeof(esc), username);
+    if (json_escape(esc, sizeof(esc), username) < 0)
+        die_msg("用户名过长");
     snprintf(buf, n, "{\"type\":\"create_session\",\"username\":\"%s\"}", esc);
 }
 
-/* 构造 post_auth_message_response 消息 */
 static void build_auth_response(char *buf, size_t n, const char *password) {
     char esc[1024];
-    json_escape(esc, sizeof(esc), password);
+    if (json_escape(esc, sizeof(esc), password) < 0)
+        die_msg("密码过长");
     snprintf(buf, n, "{\"type\":\"post_auth_message_response\",\"response\":\"%s\"}", esc);
 }
 
-/* 构造 start_session 消息，cmd 和 args 作为 JSON 字符串数组 */
 static void build_start_session(char *buf, size_t n, int argc, char **argv) {
     size_t off = 0;
     off += (size_t)snprintf(buf + off, n - off, "{\"type\":\"start_session\",\"cmd\":[");
     for (int i = 0; i < argc && off < n; i++) {
         if (i > 0) off += (size_t)snprintf(buf + off, n - off, ",");
         char esc[1024];
-        json_escape(esc, sizeof(esc), argv[i]);
+        if (json_escape(esc, sizeof(esc), argv[i]) < 0)
+            die_msg("会话命令参数过长");
         off += (size_t)snprintf(buf + off, n - off, "\"%s\"", esc);
     }
     off += (size_t)snprintf(buf + off, n - off, "],\"env\":[]}");
@@ -231,7 +271,6 @@ static int do_login(const char *socket_path, const char *username,
         }
 
         if (strcmp(type, "auth_message") == 0) {
-            /* 自动回复密码 */
             build_auth_response(msg, sizeof(msg), password);
             write_frame(fd, msg);
         } else if (strcmp(type, "success") == 0) {
@@ -278,23 +317,32 @@ fail:
 }
 
 int main(int argc, char **argv) {
-    if (argc < 6) {
+    /* 忽略 SIGPIPE，让 write() 返回 EPIPE */
+    signal(SIGPIPE, SIG_IGN);
+
+    if (argc < 5) {
         fprintf(stderr,
-            "用法: ling-greetd-ipc login <socket> <username> <password> <cmd> [args...]\n");
+            "用法：echo 密码 | ling-greetd-ipc login <socket> <username> <cmd> [args...]\n");
         return 1;
     }
 
     if (strcmp(argv[1], "login") != 0) {
-        fprintf(stderr, "ling-greetd-ipc: 未知命令 '%s'，当前支持: login\n", argv[1]);
+        fprintf(stderr, "ling-greetd-ipc: 未知命令 '%s'，当前支持：login\n", argv[1]);
         return 1;
     }
 
     const char *socket_path = argv[2];
     const char *username    = argv[3];
-    const char *password    = argv[4];
-    /* cmd = argv[5], args = argv[6..] */
-    int cmd_argc = argc - 5;
-    char **cmd_argv = argv + 5;
+    /* argv[4] = cmd, argv[5..] = args */
+    int cmd_argc = argc - 4;
+    char **cmd_argv = argv + 4;
+
+    /* 从 stdin 读取密码 */
+    char password[1024];
+    if (read_password(password, sizeof(password)) < 0)
+        die_msg("无法从标准输入读取密码");
+    if (password[0] == '\0')
+        die_msg("密码不能为空");
 
     return do_login(socket_path, username, password, cmd_argc, cmd_argv);
 }

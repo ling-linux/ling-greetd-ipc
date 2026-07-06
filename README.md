@@ -14,13 +14,13 @@ make
 ## 用法
 
 ```
-ling-greetd-ipc login <socket> <username> <password> <cmd> [args...]
+echo "密码" | ling-greetd-ipc login <socket> <username> <cmd> [args...]
 ```
 
 - `<socket>`: greetd Unix socket 路径（通常来自 `$GREETD_SOCK`）
 - `<username>`: 用户名
-- `<password>`: 密码（同时用于 PAM 认证）
 - `<cmd> [args...]`: 认证成功后启动的会话命令及参数
+- 密码从 **stdin** 读取（不通过命令行参数，避免 `/proc/*/cmdline` 暴露）
 
 **返回值**：
 
